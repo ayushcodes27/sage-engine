@@ -1,145 +1,206 @@
 # SAGE: Sequence-Aware Gateway Engine (V2)
 
-**SAGE** (Sequence-Aware Gateway Engine) is a high-throughput, behavioral machine-learning bot detection reverse proxy for modern e-commerce web applications.
-
-Rather than relying on brittle client fingerprints, IP blacklists, or User-Agent rules that are trivially bypassed by modern attackers, SAGE classifies traffic **purely through session-level behavioral and macro-timing features** using a binary XGBoost classifier.
+**SAGE** (Sequence-Aware Gateway Engine) is a behavioral machine-learning bot detection reverse proxy for e-commerce web applications. Instead of relying on brittle client fingerprints, IP blacklists, or User-Agent rules, SAGE evaluates **session-level navigation behavior and macro-timing features** using binary XGBoost classifiers behind a Spring Cloud Gateway reverse proxy.
 
 [![CI](https://github.com/YashDevrukhakar14/sage-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/YashDevrukhakar14/sage-engine/actions/workflows/ci.yml)
+![Enforcement Status](https://img.shields.io/badge/enforcement-disabled%20(shadow%20mode)-red)
+![Gateway](https://img.shields.io/badge/gateway-Java%2021%20%7C%20Spring%20Cloud-blue)
+![ML Service](https://img.shields.io/badge/ml--service-Python%20%7C%20FastAPI%20%7C%20XGBoost-green)
+
+> **Scientific status.** Pre-registered live safety gates were **not met** (macro bot recall target >= 90%; observed 33.3%–66.7% across campaigns A–C because `asset_fetching_bot` evades all deployed models at 0.0% recall). **Automated blocking remains disabled (`ENFORCEMENT_ENABLED=false`)** — SAGE operates strictly in observe-only shadow mode. All numbers below match [`docs/RESULTS.md`](docs/RESULTS.md) and the committed JSON outputs under `results/`.
 
 ---
 
 ## Table of Contents
 
-1. [Architecture Overview](#1-architecture-overview)
-2. [Tech Stack](#2-tech-stack)
-3. [Behavioral Feature Contract](#3-behavioral-feature-contract)
-4. [Key Experimental Results & Evaluation](#4-key-experimental-results--evaluation)
-5. [Adversarial Robustness & Pre-Registered Negative Result](#5-adversarial-robustness--pre-registered-negative-result)
-6. [Getting Started & Local Deployment](#6-getting-started--local-deployment)
-7. [Running Validations & Evaluations](#7-running-validations--evaluations)
-8. [Governance & Auditing](#8-governance--auditing)
-9. [Kafka delivery guarantees](docs/KAFKA_DELIVERY.md)
+1. [At a Glance](#1-at-a-glance)
+2. [Dashboard & Observability Showcase](#2-dashboard--observability-showcase)
+3. [Architecture & Data Flow](#3-architecture--data-flow)
+4. [Behavioral Feature Contract](#4-behavioral-feature-contract)
+5. [Results of Record (Axes A–D)](#5-results-of-record-axes-ad)
+6. [Limitations & Open Findings](#6-limitations--open-findings)
+7. [Getting Started](#7-getting-started)
+8. [Reproducing Results & Validation](#8-reproducing-results--validation)
+9. [Documentation & Repository Map](#9-documentation--repository-map)
 
 ---
 
-## 1. Architecture Overview
+## 1. At a Glance
 
-SAGE implements a strict **two-tier architecture** that cleanly separates infrastructure capacity protection from threat classification:
+| Evaluation Axis | Dataset / Workload | Key Finding | Source |
+|---|---|---|---|
+| **A. Offline (6-month EClog)** | 35.2 M requests · 1.38 M sessions · 300 k clients | v7 prefix 8-feat: **0.9998 ROC-AUC**, **0.9896 PR-AUC**, 184/184 recall at **0.93% FPR**; `java` family holdout drops to **74.4%** | [`eclog6m_evaluation.json`](results/offline/eclog6m_evaluation.json) |
+| **B. Timestamp Resolution** | 12,935 scored test sessions · 5 jitter draws | Sub-second jitter shifts **48.05%** of navigation gaps (>10%), yet moves client ROC-AUC by **<= 0.00056** | [`eclog6m_resolution_sensitivity.json`](results/offline/eclog6m_resolution_sensitivity.json) |
+| **C. Gateway Overhead** | 4 modes × 3 concurrencies × 3 reps (single host) | Median (p50) async overhead **3.2–4.0 ms**; pre-registered gate **R7 fails at 52.07 ms** (p95 delta at c=8) | [`summary.json`](results/benchmark/bench-final-1971425f/summary.json) |
+| **D. Live Shadow Campaigns** | Synthetic traffic · 7 profiles · Runs A, B, C | Timing shadow 8-feat: **0.00% human FPR**, **33.3%–66.7% recall** (G6 **failed**); `asset_fetching_bot` **0.0%** across all models | [`regrade_runs_AB.json`](results/regrade_runs_AB.json) · [`grade.json`](results/campaign_c/diverse-6a1619a7/grade.json) |
 
-1. **Infrastructure Tier (Reverse Proxy & Rate Limiter)**: Built on Java 21 Virtual Threads and Redis Lua scripts. Handles generic token-bucket rate limiting for capacity protection and maintains temporary ban lists as enforcement memory. It **never** uses signatures, IP prefixes, or User-Agent heuristics to classify bots.
-2. **Behavioral ML Tier (Decoupled Python/FastAPI)**: Serves as the sole classification authority. Extracts rolling sliding-window behavioral features and macro-scale inter-arrival timing metrics to output real-time bot probabilities.
+---
 
-![SAGE Engine Architecture](archi_sage.png)
+## 2. Dashboard & Observability Showcase
+
+### React SOC Command Center (`sage-dashboard/sage-ui`)
+
+Live observe-only dashboard connected to the Kafka telemetry stream (`gateway-telemetry`) via a Socket.IO bridge (`sage-dashboard/bridge.js`).
+
+> *Capture note:* The two screenshots below were captured from the unmodified `sage-dashboard/sage-ui` frontend replaying genuine archived telemetry from Campaign C (`telemetry/campaign_c/diverse-6a1619a7/telemetry_diverse-6a1619a7.jsonl.gz`) over a local Socket.IO replay adapter. Service health latency (`2 ms`) reflects the median Campaign C `prodInferenceLatencyMs` (`2.43 ms`, n = 1,351). Because enforcement is disabled, `Allow` is 100.0% (`0` blocked, `0` throttled).
+
+![SAGE Command Center Overview](docs/screenshots/dashboard_overview.png)
+*Command Center overview showing service health indicators, global counters, traffic velocity gauge, shadow-mode action distribution (`Allow: 100.0%`), ML confidence gauge, threat-class breakdown (`Human 81.6%`, `Scraper 18.4%`), and top endpoint hotspots (`/api/search` flagged as `SCRAPER`).*
+
+![SAGE Command Center Feature Monitor and Live Threat Log](docs/screenshots/dashboard_features_logs.png)
+*Lower panels showing real-time behavioral feature telemetry (`Feature Monitor`) alongside the `Live Threat Log`, including high-confidence `Bot Detection` rows (`99.9%`) logged as `Allow` in shadow mode.*
+
+### Grafana Monitoring Dashboards (`grafana/provisioning/`)
+
+> *Capture note:* These screenshots originate from the repository's earlier Grafana captures (`evaluation/images/1.png` and `evaluation/images/2.png`), recorded during an enforcement-enabled load test run (which is why HTTP `403` blocks appear below). Current default configuration runs in shadow mode (`ENFORCEMENT_ENABLED=false`).
+
+| Real-Time Traffic Overview | Threat Detection & Enforcement |
+|---|---|
+| ![Grafana Traffic Overview](docs/screenshots/grafana_traffic_overview.png) | ![Grafana Threat Detection](docs/screenshots/grafana_threat_detection.png) |
+
+---
+
+## 3. Architecture & Data Flow
+
+SAGE separates **infrastructure capacity protection** from **behavioral bot classification**:
+
+1. **Tier 1 — Gateway & Rate Limiter (Java 21 / Spring Cloud Gateway):** Virtual-thread reverse proxy using Redis 7 Lua scripts for generic token-bucket capacity protection and temporary ban enforcement memory. It does not classify bots via User-Agent rules, IP prefixes, or signatures.
+2. **Tier 2 — Behavioral ML Service (Python / FastAPI / XGBoost):** Sole classification authority. Evaluates rolling sliding-window session features (up to 50 non-static requests, 5-minute inactivity timeout) once a session crosses the minimum scoring gate (**> 20 non-static requests** and **> 3 s duration**).
+3. **Streaming & Observability:** Telemetry events publish asynchronously to Apache Kafka (`gateway-telemetry`) and feed Prometheus/Grafana and the React SOC dashboard (`sage-dashboard/`).
+
+![SAGE V2 Architecture](archi_sage.png)
 
 ```text
 Incoming HTTP Request
        |
-       +---> Tier 1: Generic Token-Bucket Rate Limiter     [Capacity Protection]
+       +---> Tier 1: Generic Token-Bucket Rate Limiter     [Capacity Protection — Redis Lua]
        |
-       +---> Tier 2: Fast-Path Filter (Temporary IP Bans)  [Enforcement Memory]
+       +---> Tier 2: Fast-Path Filter (Temporary Bans)     [Enforcement Memory]
        |
-       +---> Sliding-Window Telemetry Pipeline (Redis Stream)
+       +---> Sliding-Window Telemetry (Redis Hash)         [Up to 50 non-static req / 5 min]
+       |
+       +---> ML Inference Service (FastAPI + XGBoost)      [Sole Classification Authority]
        |           |
-       |           +---> Extracts 7/8 Behavioral & Timing Features
+       |           +---> prod_sage_binary_7feat            (7 features — baseline)
+       |           +---> shadow_eclog_timing_8feat         (8 features + macro-timing)
+       |           +---> extra shadow (Campaign C): v7 prefix 8-feat
        |
-       +---> ML Inference Service (Binary XGBoost)         [Sole Classification Authority]
-                   |
-                   +---> Production Model : sage_binary_v1      (7 Features)
-                   +---> Active Shadow Model: timing-v1         (8 Features + Macro-Timing)
+       +---> Kafka Telemetry Topic (gateway-telemetry) ---> Grafana / Prometheus / React UI
 ```
 
----
+### Technology Stack
 
-## 2. Tech Stack
-
-| Layer | Technology |
+| Layer | Technologies |
 |---|---|
 | **Gateway / Reverse Proxy** | Java 21, Spring Boot, Spring Cloud Gateway, Virtual Threads (Project Loom) |
-| **Machine Learning & Pipeline** | Python 3.11+, XGBoost, Scikit-learn, FastAPI, Pandas, NumPy, SciPy |
-| **State & Streaming** | Redis 7 (Lua token bucket), Apache Kafka (telemetry event stream) |
-| **Monitoring & Observability** | Prometheus, Grafana |
-| **Testing & Traffic Generation** | Locust, Puppeteer Stealth, Playwright, Python ThreadPool Harness |
-| **CI** | GitHub Actions (Java + Python tests, model integrity check) |
+| **ML & Evaluation** | Python 3.12 (results of record) / 3.11 (container), XGBoost, Scikit-learn, FastAPI, Pandas, NumPy, SciPy |
+| **State & Streaming** | Redis 7 (Lua token bucket + telemetry cache), Apache Kafka (single broker locally) |
+| **Dashboard & Observability** | React 19, Vite, Recharts, Socket.IO (`sage-dashboard/`), Prometheus, Grafana |
+| **Traffic & Testing** | Python ThreadPool harness, Locust, Playwright, Puppeteer Stealth, pytest, JUnit/Maven |
+| **CI** | GitHub Actions (Java + Python test suites, frozen model integrity check, dashboard build/lint, Compose validation) |
 
-Kafka producer guarantees, topic replication configuration, and the explicit
-single-broker local limitation are documented in
-[`docs/KAFKA_DELIVERY.md`](docs/KAFKA_DELIVERY.md).
+Kafka producer guarantees (`acks=all`, idempotence, timeouts), multi-broker configuration (`RF=3`, `min.insync.replicas=2`), and the single-broker local Compose limitation are documented in [`docs/KAFKA_DELIVERY.md`](docs/KAFKA_DELIVERY.md).
 
 ---
 
-## 3. Behavioral Feature Contract
+## 4. Behavioral Feature Contract
 
-SAGE evaluates sessions based on canonical navigation patterns across a rolling sliding window (up to **50 non-static requests**, **5-minute inactivity timeout**):
+Sessions are scored across a rolling sliding window once they pass the scoring gate (**> 20 non-static requests** and **> 3 s elapsed**).
 
-| Feature | Description | Role in Detection |
+| Feature | Definition | Detection Role |
 |---|---|---|
-| `SAGE_Session_Depth` | Count of non-static requests in the rolling window | Enforces minimum scoring gate (> 20 requests) |
-| `SAGE_Temporal_Variance` | Coefficient of variation (std / mean) of inter-arrival times (IAT) | Flags unnaturally uniform or robotic delays |
-| `SAGE_Request_Velocity` | Requests per second over active session duration | Identifies volumetric velocity bursts |
-| `SAGE_Behavioral_Diversity` | Shannon entropy of visited canonical paths | Detects repetitive scraping loops vs. organic exploration |
-| `SAGE_Endpoint_Concentration` | Proportion of requests hitting the most frequent endpoint | Detects single-resource hammering or pricing sweeps |
-| `SAGE_Cart_Ratio` | Ratio of cart/checkout requests to total requests | Signals intentional conversion behavior vs. pure scraping |
-| `SAGE_Asset_Skip_Ratio` | Proportion of non-static to total requests | Flags scrapers that skip CSS/JS/image asset downloads |
-| `SAGE_NonStatic_Navigation_Gap` | Median IAT (seconds) between non-static requests | Differentiates human reading dwell time from automation |
-| `SAGE_NonStatic_Long_Gap_Ratio` | Fraction of IAT intervals >= 500 ms | Captures human reading pauses vs. robotic pacing |
+| `SAGE_Session_Depth` | Count of non-static requests in the rolling window | Enforces minimum scoring gate (> 20) |
+| `SAGE_Temporal_Variance` | Coefficient of variation (std / mean) of inter-arrival times (IAT) | Flags uniform or robotic request cadence |
+| `SAGE_Request_Velocity` | Requests per second across active session duration | Captures volumetric bursts |
+| `SAGE_Behavioral_Diversity` | Shannon entropy of visited canonical paths | Separates repetitive scraping from organic browsing |
+| `SAGE_Endpoint_Concentration` | Share of requests targeting the single most frequent endpoint | Detects targeted hammering or price sweeps |
+| `SAGE_Cart_Ratio` | Fraction of cart/checkout requests in the session | Captures conversion intent |
+| `SAGE_Asset_Skip_Ratio` | Non-static requests relative to total requests | Flags clients that skip CSS/JS/image assets |
+| `SAGE_NonStatic_Navigation_Gap` | Median IAT (seconds) between non-static requests | Captures human reading dwell vs. automation |
+| `SAGE_NonStatic_Long_Gap_Ratio` | Fraction of non-static IAT intervals >= 500 ms | Distinguishes human pauses from scripted pacing |
 
 ---
 
-## 4. Key Experimental Results & Evaluation
+## 5. Results of Record (Axes A–D)
 
-> **Revision notice.** The results of record are in [`docs/RESULTS.md`](docs/RESULTS.md); how to reproduce them is in
-> [`docs/REPRODUCE.md`](docs/REPRODUCE.md); unfinished work is in [`Future Enhancements.md`](Future%20Enhancements.md).
-> The summary table and gate tables below are the earlier summary and are **partly superseded**: Axis 1 (one-day holdout)
-> is replaced by the six-month evaluation, Axis 2 (Zanbil) was not reproduced in this revision, the live recall range
-> "60.67%-66.67%" omits run B (33.33%), and the production 7-feature model flags 33-35% of humans in the live
-> campaigns. `docs/RESULTS.md` section 6 lists every difference.
+Every metric below is generated by a committed script from committed or hash-pinned inputs and protocols committed **before** evaluation (`git log`). Full intervals, Brier scores, and hashes live in [`docs/RESULTS.md`](docs/RESULTS.md) and `results/`.
 
-SAGE V2 is validated across **three independent evaluation axes** with exact **95% Clopper-Pearson confidence intervals (CI)**. For full data tables and analysis, see [`docs/RESULTS.md`](docs/RESULTS.md).
+### Axis A — Six-Month EClog Offline Evaluation (Client Level)
 
-### Summary Table
+Client-grouped 60/20/20 hash split (`configs/split_eclog6m_v1.json`) yielding **184 bot** and **7,307 human** scored test clients (client score = max across scored sessions). Thresholds are selected on **validation** (FPR <= 1%) and applied unchanged to test.
 
-| Evaluation Axis | Dataset / Target | Model | Bot Recall (95% CI) | Human FPR (95% CI) | Outcome |
-|---|---|---|---|---|---|
-| **Axis 1: Offline Holdout** | `ScienceDirect.com` — ECLog, 1,202 clients | 8-Feat Timing XGBoost | **95.87%** (94.6%–96.9%) | **1.21%** (0.7%–1.9%) | +6.31% recall gain from macro-timing |
-| **Axis 2: Cross-Site Domain Shift** | `zanbil.ir` — 10.36M real requests | 8-Feat Timing XGBoost | **76.80%** (73.5%–79.9%) | **14.21%** (13.6%–14.8%) | 93–100% recall on Googlebot, Bingbot, MJ12bot |
-| **Axis 3: Live 350-Client Shadow** | Live Gateway (`diverse-8881bc1c` / `diverse-ba1a90e8`) | 8-Feat Shadow Model | **60.67%–66.67%** (Macro) | **0.00%** (0.00%–1.83%) | **NEGATIVE RESULT** — gates FAILED, enforcement stays DISABLED |
-| **Model Selection** | ECLog Holdout | XGBoost vs. Random Forest | **94.88% Acc** (XGB) vs. 93.12% (RF) | N/A | XGBoost: **10x lower inference latency (0.18 ms)** |
+> *Label caveat:* EClog labels come from a **User-Agent rule** (`label_eclog.py`), not independent ground truth. AUCs measure agreement with self-identified crawlers; disguised bots are absent.
+
+![Axis A Offline EClog6m Evaluation](docs/screenshots/eval_offline_eclog6m.png)
+
+| Model | ROC-AUC (95% CI) | PR-AUC | Operating Point | Recall | Human FPR |
+|---|---:|---:|---|---:|---:|
+| **v7 prefix 8-feat** | **0.9998** (0.9995–1.0000) | **0.9896** | val FPR <= 1% (`thr 0.0176`) | 184/184 (100%) | **0.93%** (68/7,307) |
+| **Markov path baseline** | **0.9989** (0.9982–0.9994) | **0.9381** | val FPR <= 1% (`thr -1.3517`) | 184/184 (100%) | **0.86%** (63/7,307) |
+| **Frozen timing 8-feat** | **0.9980** (0.9965–0.9993) | **0.9293** | fixed `thr 0.35` | 180/184 (97.8%) | **0.30%** (22/7,307) |
+| **Frozen 7-feat (`sage_binary_model`)** | 0.9128 (0.9053–0.9199) | 0.1417 | fixed `thr 0.50` | 184/184 (100%) | **82.07%** (5,997/7,307) |
+
+Precision of the v7 operating point is **73%** at 2.5% bot prevalence. **Crawler-family holdout** (retrain with one family excluded): `bingbot` **99.6%** (503/505), `mj12bot` **97.2%** (279/287), `google` **100%** (71/71), `other` **100%** (36/36), `java` **74.4%** (32/43; 95% CI 59%–86%). Because `bingbot` and `mj12bot` represent **84%** of scored bot clients (792/942), pooled recall mostly reflects those two crawlers. Only **1.5%** of bot sessions and **9.4%** of human sessions reach the scoring gate.
+
+### Axis B — Timestamp Resolution Sensitivity
+
+EClog logs use 1-second timestamps while the gateway measures milliseconds. Perturbing 12,935 scored test sessions with uniform sub-second jitter (5 draws, seeds 42–46) shifts **48.05%** of `NonStatic_Navigation_Gap` values and **19.26%** of `NonStatic_Long_Gap_Ratio` values by >10%, yet moves client ROC-AUC by at most **0.00056** — crossing no pre-declared sensitivity threshold.
+
+![Axis B Resolution Sensitivity](docs/screenshots/eval_resolution_sensitivity.png)
+
+### Axis C — Gateway Overhead Benchmark (`bench-final-1971425f`)
+
+4 modes (`off`, `features`, `async`, `sync`) × 3 concurrency levels (1, 8, 32) × 3 repetitions, 200 req/worker, 3:1 non-static:static mix, 20 ms think time, 0 errors.
+
+![Axis C Gateway Overhead Benchmark](docs/screenshots/eval_gateway_overhead.png)
+
+Median (p50) overhead of async scoring vs. proxy-only stays at **3.2–4.0 ms** across all concurrencies. However, the pre-registered tail-latency gate **R7 (max p95(async) − p95(off) < 50 ms) FAILED at 52.07 ms** at concurrency 8. All components and the load generator shared one laptop (i5-13420H, 12 threads, 16 GB RAM, CPU governor `powersave`), so p95 includes local CPU contention.
+
+### Axis D — Live Shadow Campaigns (Runs A, B, and C)
+
+Synthetic traffic with 7 profiles routed through the real gateway (`results/regrade_runs_AB.json` and `results/campaign_c/diverse-6a1619a7/grade.json`, tag `v3-campaign-c`). Runs A and B have 350 clients (200 human, 150 bot); Run C has 450 clients (300 human, 150 bot).
+
+![Axis D Live Shadow Campaigns Comparison](docs/screenshots/eval_campaign_comparison.png)
+
+| Run | Scored | Timing 8-feat Recall | Timing 8-feat Human FPR | Prod 7-feat Human FPR | Pre-registered G6 (>= 90%) |
+|---|---:|---:|---:|---:|---|
+| **A** (`diverse-8881bc1c`) | 341/350 | 60.67% | 0.00% (0/200) | 35.00% (70/200) | **FAILED** |
+| **B** (`diverse-ba1a90e8`) | 297/350 | 33.33% | 0.00% (0/200) | 32.50% (65/200) | **FAILED** |
+| **C** (`diverse-6a1619a7`) | 450/450 | 66.67% | 0.00% (0/300; upper 95% 0.99%) | 34.33% (103/300) | **FAILED** |
+
+Key negative findings from Run C:
+- **`asset_fetching_bot` evades every deployed model (0.0% recall).** Fetching CSS/JS/images produces browser-like asset ratios (26% skip) and 0.18 s gaps.
+- **The production 7-feature model is not a safe baseline.** It flags 32.5%–35.0% of synthetic humans and 82.07% of EClog test humans at threshold 0.50.
+- **EClog-calibrated v7 thresholds do not transfer.** On Run C, the frozen threshold (`0.0176`) flags **98.67%** of humans; the stricter threshold (`0.9929`) flags **0.00%** of bots due to 10–100× higher request velocity in synthetic traffic.
+- **Enforcement remains disabled (`ENFORCEMENT_ENABLED=false`).**
+
+> *Note on earlier README claims:* The one-day EClog holdout (95.87% / 1.21%), the unverified Zanbil.ir cross-site claim, the non-deployed LOPO Isolation Forest hybrid claim, and the old "60.67%–66.67%" recall range (omitting Run B's 33.33%) are superseded by the results of record above. See [`docs/RESULTS.md` §6](docs/RESULTS.md#6-results-that-differ-from-the-earlier-manuscriptreadme-claims) for the complete reconciliation table.
 
 ---
 
-## 5. Adversarial Robustness & Pre-Registered Negative Result
+## 6. Limitations & Open Findings
 
-SAGE V2 enforces a strict scientific principle: **if pre-registered safety gates fail under live controlled validation, the campaign is reported as a negative result and enforcement is kept disabled.**
+1. **Weak offline labels:** EClog bot labels reflect a User-Agent rule (self-identified crawlers); stealth/disguised bots are absent.
+2. **Synthetic live campaigns:** Seven scripted profiles on a mock target site, single gateway, one seed set per run; `asset_fetching_bot` remains undetected.
+3. **Timestamp granularity gap:** EClog is 1 s while the gateway measures ms; Axis B bounds perturbation sensitivity but cannot substitute for native ms training logs.
+4. **Threshold distribution shift:** EClog operating points fail to transfer directly to higher-velocity live traffic.
+5. **Single-host benchmark:** Axis C overhead reflects laptop CPU contention (`powersave` governor); multi-host benchmarking is pending.
+6. **Runtime Python mismatch:** Results of record ran on Python 3.12; the container image pins Python 3.11.
+7. **Cross-site validation unavailable:** The restricted Zanbil.ir source file fails checksum verification here and is not reproduced or endorsed.
+8. **Single-broker local Kafka:** `infra/docker-compose.yml` uses RF=1 / `min.insync.replicas=1` for local dev only; see [`docs/KAFKA_DELIVERY.md`](docs/KAFKA_DELIVERY.md).
 
-### Pre-Registered Safety Gate Evaluation (Live 350-Client Campaign)
-
-| Gate | Threshold | Observed | Result |
-|---|---|---|---|
-| Scoring Coverage | >= 100.00% | **97.43%** (341/350 clients) | **FAILED** |
-| Macro-Average Bot Recall | >= 90.00% | **60.67%–66.67%** | **FAILED** |
-| Human FPR | <= 1.00% | **0.00%** (0/200 false positives) | **PASSED** |
-
-**Conclusion:** Enforcement is strictly kept disabled (`ENFORCEMENT_ENABLED=false`).
-
-### Evasion Profile Breakdown
-
-| Profile | Evasion Technique | Detection | Engineering Analysis |
-|---|---|---|---|
-| **`slow_scraper`** | Residential IP rotation, random 3–7 s jitter | **100.00% Recall** | Caught by non-static navigation gap and temporal variance anomalies |
-| **`fast_scraper`** | High-velocity API navigation | **100.00% Recall** | Identified by velocity bursts and endpoint concentration |
-| **Commercial Crawlers** | `Googlebot`, `Bingbot`, `MJ12bot` (Zanbil.ir) | **92.9%–100.0% Recall** | Identified by high behavioral diversity and systematic crawl sequencing |
-| **`asset_fetching_bot`** | Faithfully fetches all CSS/JS assets per page | **0.00% Recall (Evaded)** | **Architectural Gap**: server-side asset ratios match standard browsers when all assets are downloaded |
-| **Headless Stealth Browser** | Puppeteer Stealth + randomized bezier mouse paths | **Evaded ML layer** | Full-browser execution is indistinguishable from humans without client-side attestation |
+Planned follow-ups are tracked in [`Future Enhancements.md`](Future%20Enhancements.md).
 
 ---
 
-## 6. Getting Started & Local Deployment
+## 7. Getting Started
 
 ### Prerequisites
 
 - Docker & Docker Compose (v2.20+)
-- Java 21 JDK
-- Python 3.11+
+- Java 21 JDK (for local gateway builds/tests)
+- Python 3.11+ (3.12 used for results of record)
+- Node.js 20.19+ or 22.12+ (for the optional React dashboard)
 
 ### Quick Start (Docker Compose)
 
@@ -148,98 +209,80 @@ SAGE V2 enforces a strict scientific principle: **if pre-registered safety gates
 git clone https://github.com/YashDevrukhakar14/sage-engine.git
 cd sage-engine
 
-# 2. Start the full SAGE infrastructure stack
-docker compose -f infra/docker-compose.yml up -d
+# 2. Configure optional environment overrides (copy infra/.env.example -> infra/.env)
+export SAGE_REDIS_HOST_PORT=6390          # if host Redis occupies 6379
+export SAGE_PROBE_SECRET=$(openssl rand -hex 16)
+# export EXTRA_SHADOW_MODEL_FILES=eclog6m_prefix_8feature_v1.pkl  # Campaign C shadow only
 
-# 3. Verify services are healthy
+# 3. Start the core stack
+docker compose -f infra/docker-compose.yml up -d --build redis zookeeper kafka ecommerce-shell sage-ml sage-gateway
+
+# 4. Verify health
 curl http://localhost:8083/actuator/health
 curl http://localhost:8000/health
 ```
 
-Optional settings (Redis host port, probe secret, admin token, trusted proxies, ML mode, extra shadow models,
-Grafana password) are listed in [`infra/.env.example`](infra/.env.example); copy it to `infra/.env` (gitignored) to
-change them.
+Security and configuration notes (all options documented in [`infra/.env.example`](infra/.env.example)):
+- Route admin endpoint (`POST /admin/routes`) is **disabled** unless `SAGE_ADMIN_TOKEN` is set (sent via `X-SAGE-Admin-Token`).
+- `X-Forwarded-For` / `X-Real-IP` are honoured only from `SAGE_TRUSTED_PROXIES` (defaults to loopback + private ranges).
 
-- The route admin API (`POST /admin/routes`) is **disabled** unless `SAGE_ADMIN_TOKEN` is set; callers send it in the
-  `X-SAGE-Admin-Token` header.
-- The gateway honours `X-Forwarded-For` / `X-Real-IP` only from trusted proxies (`SAGE_TRUSTED_PROXIES`, default
-  loopback + private ranges, which covers the local traffic generators). Set it to your load balancer's address
-  when the gateway faces the internet.
-
-### Live Dashboard (optional)
-
-The React dashboard reads gateway telemetry from Kafka through a small Socket.IO bridge. Requires Node.js 20.19+ or 22.12+ (needed by Vite) and the stack above running.
+### Optional Live Dashboard
 
 ```bash
-# Terminal 1: Kafka -> Socket.IO bridge on http://localhost:6006
+# Terminal 1: Kafka -> Socket.IO bridge (http://localhost:6006)
 cd sage-dashboard && npm install && npm start
 
-# Terminal 2: dashboard UI on http://localhost:5173
+# Terminal 2: React SOC UI (http://localhost:5173)
 cd sage-dashboard/sage-ui && npm install && npm run dev
 ```
 
-The bridge honours `BRIDGE_PORT`, `KAFKA_BROKER`, `KAFKA_TOPIC`, `KAFKA_GROUP_ID`, `GATEWAY_HEALTH_URL`, `ML_HEALTH_URL`, `REDIS_HOST`, `REDIS_PORT` and `UI_ORIGIN`;
-the UI reads `VITE_BRIDGE_URL` (default `http://localhost:6006`).
-
-### Exposed Endpoints
+### Service Endpoints
 
 | Service | URL |
 |---|---|
 | **SAGE Gateway** | `http://localhost:8083` |
-| **SAGE ML Service** | `http://localhost:8000` — `/health` returns active model SHA-256 & contract hash |
-| **Mock Target App** | `http://localhost:3030` (direct) · `http://localhost:8083/products` (via gateway) |
-| **Kafka UI** | `http://localhost:8090` |
-| **Grafana Dashboard** | `http://localhost:5050` |
+| **SAGE ML Service** | `http://localhost:8000` (`/health` exposes active model SHA-256 & contract hash) |
+| **Mock E-Commerce Target** | `http://localhost:3030` (direct) · `http://localhost:8083/products` (via gateway) |
+| **React SOC Dashboard** | `http://localhost:5173` (bridge on `:6006`) |
+| **Grafana** | `http://localhost:5050` |
 | **Prometheus** | `http://localhost:9091` |
+| **Kafka UI** | `http://localhost:8090` |
 | **RedisInsight** | `http://localhost:5540` |
 
 ---
 
-## 7. Running Validations & Evaluations
+## 8. Reproducing Results & Validation
 
-> The commands below are the earlier set. The current, verified commands (data build, offline evaluations, benchmark, campaign C, grading) are in [`docs/REPRODUCE.md`](docs/REPRODUCE.md); the live generator now needs a clean git tree and `SAGE_PROBE_SECRET`.
+Full step-by-step instructions (including EClog download, session rebuild, Campaign C grading, and benchmark reruns) are in [`docs/REPRODUCE.md`](docs/REPRODUCE.md).
 
 ```bash
-# 0. Cryptographically verify frozen models & contracts (tag v2-frozen-models-v6)
-#    Models, contracts and datasets must match the tag byte for byte. Scoring-path source files that were
-#    deliberately revised after the tag (inference_service/main.py, MLInferenceFilter.java,
-#    RedisTelemetryService.java, application.yaml) are listed for information only, the same rule as the CI
-#    integrity step. Add --strict to fail on those too; add --allow-dirty when you have uncommitted changes.
-python ml_pipeline/scripts/evaluate/verify_frozen_manifests.py
+# Automated test suites
+python3 -m venv .venv && .venv/bin/pip install -r ml_pipeline/requirements.txt -r ml_pipeline/requirements-harness.txt pytest==8.3.4
+.venv/bin/python -m pytest ml_pipeline/tests -q             # 89 Python ML & parity tests
+(cd sage-gateway && ./mvnw -o test)                         # 37 Java Gateway unit tests
 
-# 1. Run automated test suites
-pytest ml_pipeline                      # Python ML unit & parity tests (89 tests)
-cd sage-gateway && mvn test             # Java Spring Gateway test suite (37 tests)
+# Dashboard checks
+(cd sage-dashboard && npm test)
+(cd sage-dashboard/sage-ui && npm test && npm run lint && npm run build)
 
-# 2. Run Zanbil.ir 10.36M cross-site evaluation
-python ml_pipeline/scripts/evaluate/evaluate_zanbil_crosssite.py \
-  --access-log   ml_pipeline/data/access.log \
-  --hostname-csv ml_pipeline/data/client_hostname.csv \
-  --timing-model ml_pipeline/models/eclog_timing_binary_model.pkl \
-  --sixfeat-model ml_pipeline/models/eclog_6feature_binary_model.pkl \
-  --report       ml_pipeline/reports/zanbil_crosssite_evaluation.md \
-  --results-json ml_pipeline/reports/zanbil_crosssite_results.json
-
-# 3. Run 350-client live shadow traffic campaign
-python load-tests/diverse-shadow-traffic.py
-
-# 4. Collect telemetry and generate statistical report
-python ml_pipeline/scripts/data/collect_shadow_telemetry.py \
-  --output load-tests/telemetry.jsonl
-
-python ml_pipeline/scripts/evaluate/evaluate_shadow.py \
-  --telemetry load-tests/telemetry.jsonl \
-  --manifest  load-tests/diverse_manifest.json \
-  --report    load-tests/diverse_report.md
+# Cryptographic frozen-model integrity check (tag v2-frozen-models-v6)
+.venv/bin/python ml_pipeline/scripts/evaluate/verify_frozen_manifests.py
 ```
+
+Running `load-tests/diverse-shadow-traffic.py` requires a clean git tree, `SAGE_PROBE_SECRET`, `--frozen-manifest`, and `--campaign-config`. Grading the archived Run C (`diverse-6a1619a7`) requires no Docker stack — see [`docs/REPRODUCE.md` §6](docs/REPRODUCE.md#6-axis-d-campaign-c---1-h).
 
 ---
 
-## 8. Governance & Auditing
+## 9. Documentation & Repository Map
 
-All project development, model freezing, evaluation runs, and validation decisions are immutably logged in the audit and plan in [`docs/jnsm/STEP_A_AUDIT.md`](docs/jnsm/STEP_A_AUDIT.md), the git history and the committed protocols in `configs/`; pending work is tracked in [`Future Enhancements.md`](Future%20Enhancements.md).
-
-The CI pipeline (`.github/workflows/ci.yml`) automatically enforces:
-- Java Gateway compilation and full test suite
-- Python ML unit & parity tests (`pytest ml_pipeline`)
-- Model integrity verification (SHA-256 manifest check)
+| Document | Contents |
+|---|---|
+| [`docs/RESULTS.md`](docs/RESULTS.md) | Canonical results of record across Axes A–D, limitations, and reconciliation with earlier claims |
+| [`docs/REPRODUCE.md`](docs/REPRODUCE.md) | Hardware specs, data download, session build, and reproduction commands |
+| [`docs/KAFKA_DELIVERY.md`](docs/KAFKA_DELIVERY.md) | Producer delivery guarantees, multi-broker config (`RF=3`, `min.insync.replicas=2`), and local limits |
+| [`docs/jnsm/STEP_A_AUDIT.md`](docs/jnsm/STEP_A_AUDIT.md) | Engineering audit log and historical remediation notes |
+| [`docs/jnsm/SESSION_IDENTITY.md`](docs/jnsm/SESSION_IDENTITY.md) | Sessionization identity design notes |
+| [`Future Enhancements.md`](Future%20Enhancements.md) | Open research, deployment, reproducibility, and deferred audit items |
+| [`results/benchmark/README.md`](results/benchmark/README.md) | Canonical benchmark selection and reasons for superseded runs |
+| [`telemetry/README.md`](telemetry/README.md) | Archived Campaign A/B/C telemetry provenance and checksums |
+| [`sage-dashboard/README.md`](sage-dashboard/README.md) | Kafka-to-Socket.IO bridge and React dashboard layout |
