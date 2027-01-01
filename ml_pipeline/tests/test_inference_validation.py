@@ -103,3 +103,17 @@ async def test_model_inference_does_not_block_the_event_loop(monkeypatch, valid_
 
     result = await prediction
     assert result.bot_probability == 0.2
+
+
+def test_health_check_reports_degraded_without_model_and_hides_extra_shadow_objects(monkeypatch):
+    monkeypatch.setattr(main, "PROD_MODEL", None)
+    monkeypatch.setattr(main, "SHADOW_MODEL", None)
+    monkeypatch.setattr(main, "EXTRA_SHADOWS", [{"name": "extra-shadow", "model": object(), "threshold": 0.5}])
+
+    payload = main.health_check()
+
+    assert payload["status"] == "degraded"
+    assert payload["prod_model_loaded"] is False
+    assert payload["shadow_model_loaded"] is False
+    assert payload["classes"] == []
+    assert payload["extra_shadows"] == [{"name": "extra-shadow", "threshold": 0.5}]

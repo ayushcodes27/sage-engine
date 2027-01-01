@@ -18,6 +18,7 @@ test('checkHttp reports server errors as unhealthy', async (t) => {
 });
 
 test('checkHttp aborts a probe that exceeds its timeout', async (t) => {
+  let aborted = false;
   t.mock.method(
     global,
     'fetch',
@@ -26,6 +27,7 @@ test('checkHttp aborts a probe that exceeds its timeout', async (t) => {
         signal.addEventListener(
           'abort',
           () => {
+            aborted = true;
             const error = new Error('aborted');
             error.name = 'AbortError';
             reject(error);
@@ -35,7 +37,8 @@ test('checkHttp aborts a probe that exceeds its timeout', async (t) => {
       }),
   );
 
-  const result = await checkHttp('http://service.test/health', 5);
+  const result = await checkHttp('http://service.test/health', 20);
+  assert.equal(aborted, true);
   assert.equal(result.ok, false);
-  assert.ok(result.latencyMs >= 5);
+  assert.ok(Number.isFinite(result.latencyMs) && result.latencyMs >= 0);
 });

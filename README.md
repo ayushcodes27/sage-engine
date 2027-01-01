@@ -70,22 +70,42 @@ SAGE separates **infrastructure capacity protection** from **behavioral bot clas
 
 ![SAGE V2 Architecture](archi_sage.png)
 
-```text
-Incoming HTTP Request
-       |
-       +---> Tier 1: Generic Token-Bucket Rate Limiter     [Capacity Protection — Redis Lua]
-       |
-       +---> Tier 2: Fast-Path Filter (Temporary Bans)     [Enforcement Memory]
-       |
-       +---> Sliding-Window Telemetry (Redis Hash)         [Up to 50 non-static req / 5 min]
-       |
-       +---> ML Inference Service (FastAPI + XGBoost)      [Sole Classification Authority]
-       |           |
-       |           +---> prod_sage_binary_7feat            (7 features — baseline)
-       |           +---> shadow_eclog_timing_8feat         (8 features + macro-timing)
-       |           +---> extra shadow (Campaign C): v7 prefix 8-feat
-       |
-       +---> Kafka Telemetry Topic (gateway-telemetry) ---> Grafana / Prometheus / React UI
+```mermaid
+flowchart LR
+    Client["HTTP Client"] -->|"HTTP :8083"| GW["SAGE Gateway (Java 21 + Virtual Threads)"]
+    GW -->|"Tier 1: Lua Token Bucket + Ban Cache"| Redis[("Redis 7")]
+    GW -->|"Proxy Request"| Target["Mock E-Commerce Target (:3030)"]
+    GW -->|"Async POST /predict (>20 non-static req, >3s)"| ML["ML Inference Service (FastAPI + XGBoost :8000)"]
+    ML -->|"prod_sage_binary_7feat + shadow_eclog_timing_8feat + extra shadow"| ML
+    GW -->|"Telemetry Events"| Kafka["Kafka (gateway-telemetry)"]
+    Kafka --> Bridge["Socket.IO Bridge (:6006)"] --> UI["React SOC UI (:5173)"]
+    Prom["Prometheus (:9091)"] -->|"Scrape /actuator/prometheus & /metrics"| GW
+    Prom -->|"Scrape /metrics"| ML
+    Graf["Grafana (:5050)"] -->|"PromQL"| Prom
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client
+    participant GW as SAGE Gateway
+    participant R as Redis 7
+    participant ML as FastAPI + XGBoost
+    participant K as Kafka (gateway-telemetry)
+
+    Client->>GW: HTTP Request
+    GW->>R: Eval Lua token-bucket & temporary ban check
+    alt Rate limit or active ban exceeded
+        GW-->>Client: 429 / 403 (if ENFORCEMENT_ENABLED=true)
+    else Allowed
+        GW->>R: Update sliding-window session hash (<= 50 req / 5 min)
+        GW-->>Client: Proxy response from Target
+        opt Session > 20 non-static req and > 3s elapsed
+            GW->>ML: Async POST /predict (9 behavioral features)
+            ML-->>GW: Prod + Shadow scores & SHA-256 metadata
+        end
+        GW->>K: Publish telemetry event (shadow action = Allow)
+    end
 ```
 
 ### Technology Stack
@@ -236,18 +256,19 @@ cd sage-dashboard && npm install && npm start
 cd sage-dashboard/sage-ui && npm install && npm run dev
 ```
 
-### Service Endpoints
+### Service Endpoints & Key APIs
 
-| Service | URL |
-|---|---|
-| **SAGE Gateway** | `http://localhost:8083` |
-| **SAGE ML Service** | `http://localhost:8000` (`/health` exposes active model SHA-256 & contract hash) |
-| **Mock E-Commerce Target** | `http://localhost:3030` (direct) · `http://localhost:8083/products` (via gateway) |
-| **React SOC Dashboard** | `http://localhost:5173` (bridge on `:6006`) |
-| **Grafana** | `http://localhost:5050` |
-| **Prometheus** | `http://localhost:9091` |
-| **Kafka UI** | `http://localhost:8090` |
-| **RedisInsight** | `http://localhost:5540` |
+| Service | Endpoint / URL | Purpose |
+|---|---|---|
+| **SAGE Gateway** | `http://localhost:8083/actuator/health` | Gateway health & Actuator probes |
+| **SAGE Gateway** | `POST http://localhost:8083/admin/routes` | Dynamic route admin (disabled unless `SAGE_ADMIN_TOKEN` is set) |
+| **SAGE ML Service** | `POST http://localhost:8000/predict` | Score `GatewayTelemetry` across prod + shadow XGBoost models |
+| **SAGE ML Service** | `GET http://localhost:8000/health` | Model readiness, SHA-256 hashes, feature maps & contract hash |
+| **SAGE ML Service** | `GET http://localhost:8000/metrics` | Prometheus counters & latency histograms |
+| **Mock E-Commerce Target** | `http://localhost:3030` (direct) · `http://localhost:8083/products` (via gateway) | Target web application |
+| **React SOC Dashboard** | `http://localhost:5173` (bridge on `:6006`) | Live shadow-mode telemetry console |
+| **Grafana / Prometheus** | `http://localhost:5050` / `http://localhost:9091` | Metrics visualization & scraping |
+| **Kafka UI / RedisInsight** | `http://localhost:8090` / `http://localhost:5540` | Stream & cache inspection |
 
 ---
 
@@ -258,11 +279,11 @@ Full step-by-step instructions (including EClog download, session rebuild, Campa
 ```bash
 # Automated test suites
 python3 -m venv .venv && .venv/bin/pip install -r ml_pipeline/requirements.txt -r ml_pipeline/requirements-harness.txt pytest==8.3.4
-.venv/bin/python -m pytest ml_pipeline/tests -q             # 89 Python ML & parity tests
-(cd sage-gateway && ./mvnw -o test)                         # 37 Java Gateway unit tests
+.venv/bin/python -m pytest ml_pipeline/tests -q             # 98 passed, 1 skipped locally
+(cd sage-gateway && ./mvnw -o test)                         # 37 Java Gateway unit tests (requires JDK 21)
 
 # Dashboard checks
-(cd sage-dashboard && npm test)
+(cd sage-dashboard && npm test)                             # 6 passed
 (cd sage-dashboard/sage-ui && npm test && npm run lint && npm run build)
 
 # Cryptographic frozen-model integrity check (tag v2-frozen-models-v6)
